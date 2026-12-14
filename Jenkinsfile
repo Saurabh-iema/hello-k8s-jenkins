@@ -1,60 +1,61 @@
 pipeline {
     agent any
-    options {
-        timestamps()
-        disableConcurrentBuilds()
-    }
+
     environment {
-        // Replace YOUR_GITHUB_USERNAME with your lowercase GitHub username.
-        IMAGE_NAME = 'ghcr.io/YOUR_GITHUB_USERNAME/hello-k8s'
-        K8S_NAMESPACE = 'jenkins-deploy'
+        DOCKERHUB_REPO = 'saurabhkumbhar7/hello-k8s'
+        DOCKERHUB_CREDENTIALS = 'dockerhub-credentials'
+        K8S_NAMESPACE = 'hello-k8s'
+        APP_NAME = 'hello-k8s'
     }
+
     stages {
         stage('Checkout') {
-            steps { checkout scm }
-        }
-        stage('Build image') {
             steps {
-                sh 'docker build --pull -t ${IMAGE_NAME}:${BUILD_NUMBER} -t ${IMAGE_NAME}:latest .'
+                checkout scm
             }
         }
-        stage('Push image to GHCR') {
+
+        stage('Test') {
             steps {
-                withCredentials([usernamePassword(
-                    credentialsId: 'ghcr-credentials',
-                    usernameVariable: 'GHCR_USER',
-                    passwordVariable: 'GHCR_TOKEN'
-                )]) {
-                    sh '''
-                        set +x
-                        echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
-                        docker push "${IMAGE_NAME}:${BUILD_NUMBER}"
-                        docker push "${IMAGE_NAME}:latest"
-                        docker logout ghcr.io
-                    '''
+                sh 'python3 -m compileall -q app.py'
+            }
+        }
+
+        stage('Build image') {
+            steps {
+                script {
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}"
+                    def image = docker.build("${DOCKERHUB_REPO}:${IMAGE_TAG}")
+                    docker.withRegistry('https://index.docker.io/v1/', DOCKERHUB_CREDENTIALS) {
+                        image.push()
+                        image.push('latest')
+                    }
                 }
             }
         }
+
         stage('Deploy to Minikube') {
             steps {
                 sh '''
                     kubectl apply -f k8s/namespace.yaml
                     kubectl apply -f k8s/deployment.yaml
                     kubectl apply -f k8s/service.yaml
-                    kubectl set image deployment/hello-k8s hello-k8s="${IMAGE_NAME}:${BUILD_NUMBER}" -n "${K8S_NAMESPACE}"
-                    kubectl rollout status deployment/hello-k8s -n "${K8S_NAMESPACE}" --timeout=180s
+                    kubectl set image deployment/${APP_NAME} \
+                      ${APP_NAME}=docker.io/${DOCKERHUB_REPO}:${IMAGE_TAG} \
+                      --namespace=${K8S_NAMESPACE}
+                    kubectl rollout status deployment/${APP_NAME} \
+                      --namespace=${K8S_NAMESPACE} --timeout=180s
                 '''
             }
         }
-        stage('Verify') {
-            steps {
-                sh 'kubectl get pods,svc -n "${K8S_NAMESPACE}"'
-            }
-        }
     }
+
     post {
-        always {
-            sh 'docker image prune -f || true'
+        success {
+            echo "Deployment successful: docker.io/${DOCKERHUB_REPO}:${IMAGE_TAG}"
+        }
+        failure {
+            echo 'Pipeline failed. Review the stage logs above.'
         }
     }
 }
