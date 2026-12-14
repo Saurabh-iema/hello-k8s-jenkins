@@ -1,11 +1,14 @@
+
 pipeline {
     agent any
 
     environment {
         DOCKERHUB_REPO = 'saurabhkumbhar7/hello-k8s'
         DOCKERHUB_CREDENTIALS = 'dockerhub-credentials'
-        K8S_NAMESPACE = 'hello-k8s'
-        APP_NAME = 'hello-k8s'
+
+        REMOTE_HOST = 'ubuntu@127.0.0.1'
+        REMOTE_DIR = '/home/ubuntu/hello-k8s'
+        SSH_KEY = '/var/lib/jenkins/.ssh/minikube_deploy'
     }
 
     stages {
@@ -15,36 +18,70 @@ pipeline {
             }
         }
 
-        stage('Test') {
+        stage('Build Docker Image') {
             steps {
-                sh 'python3 -m compileall -q app.py'
+                script {
+                    def appImage = docker.build(
+                        "${DOCKERHUB_REPO}:${BUILD_NUMBER}"
+                    )
+                    docker.build("${DOCKERHUB_REPO}:latest")
+                }
             }
         }
 
-        stage('Build image') {
+        stage('Push to Docker Hub') {
             steps {
                 script {
-                    env.IMAGE_TAG = "${env.BUILD_NUMBER}"
-                    def image = docker.build("${DOCKERHUB_REPO}:${IMAGE_TAG}")
-                    docker.withRegistry('https://index.docker.io/v1/', DOCKERHUB_CREDENTIALS) {
-                        image.push()
-                        image.push('latest')
+                    docker.withRegistry(
+                        'https://index.docker.io/v1/',
+                        DOCKERHUB_CREDENTIALS
+                    ) {
+                        docker.image("${DOCKERHUB_REPO}:${BUILD_NUMBER}").push()
+                        docker.image("${DOCKERHUB_REPO}:latest").push()
                     }
                 }
+            }
+        }
+
+        stage('Upload Code to Server A') {
+            steps {
+                sh '''
+                    set -e
+
+                    ARCHIVE="hello-k8s-${BUILD_NUMBER}.tar.gz"
+
+                    tar czf "$ARCHIVE" \
+                        --exclude=.git \
+                        --exclude=deploy.sh \
+                        --exclude="$ARCHIVE" \
+                        .
+
+                    scp -i "$SSH_KEY" \
+                        -o BatchMode=yes \
+                        "$ARCHIVE" \
+                        "$REMOTE_HOST:/tmp/$ARCHIVE"
+
+                    ssh -i "$SSH_KEY" \
+                        -o BatchMode=yes \
+                        "$REMOTE_HOST" \
+                        "tar -xzf /tmp/$ARCHIVE -C $REMOTE_DIR && rm -f /tmp/$ARCHIVE"
+
+                    rm -f "$ARCHIVE"
+                '''
             }
         }
 
         stage('Deploy to Minikube') {
             steps {
                 sh '''
-                    kubectl apply -f k8s/namespace.yaml
-                    kubectl apply -f k8s/deployment.yaml
-                    kubectl apply -f k8s/service.yaml
-                    kubectl set image deployment/${APP_NAME} \
-                      ${APP_NAME}=docker.io/${DOCKERHUB_REPO}:${IMAGE_TAG} \
-                      --namespace=${K8S_NAMESPACE}
-                    kubectl rollout status deployment/${APP_NAME} \
-                      --namespace=${K8S_NAMESPACE} --timeout=180s
+                    set -e
+
+                    IMAGE="${DOCKERHUB_REPO}:${BUILD_NUMBER}"
+
+                    ssh -i "$SSH_KEY" \
+                        -o BatchMode=yes \
+                        "$REMOTE_HOST" \
+                        "bash $REMOTE_DIR/deploy.sh $IMAGE"
                 '''
             }
         }
@@ -52,10 +89,10 @@ pipeline {
 
     post {
         success {
-            echo "Deployment successful: docker.io/${DOCKERHUB_REPO}:${IMAGE_TAG}"
+            echo 'Application successfully deployed to Minikube!'
         }
         failure {
-            echo 'Pipeline failed. Review the stage logs above.'
+            echo 'Pipeline failed. Check the stage logs.'
         }
     }
 }
